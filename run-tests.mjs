@@ -131,10 +131,22 @@ async function runAll(isSecondRound) {
       return !!r.query_code;
     });
   } else {
-    // Get the first ticket id from list for subsequent tests
-    const list = await req('GET', '/api/tickets', undefined, hdr('agent'));
-    ticketId = list[0].id;
-    queryCode = list[0].query_code;
+    // Get the first NEW ticket id from list for subsequent tests (skip closed ones)
+    let list = await req('GET', '/api/tickets?status=new', undefined, hdr('agent'));
+    if (list.length > 0) {
+      ticketId = list[0].id;
+      queryCode = list[0].query_code;
+    } else {
+      // Create a fresh new ticket for this round
+      console.log('  (Creating fresh ticket for second round...)');
+      const r = await req('POST', '/api/tickets', {
+        title: 'Round 2 test ticket',
+        description: 'Fresh ticket for status flow tests',
+        contact_email: 'round2@test.com',
+      });
+      ticketId = r.id;
+      queryCode = r.query_code;
+    }
   }
 
   await test('Valid query code returns ticket + attachments', async () => {

@@ -1,11 +1,11 @@
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import { nanoid } from 'nanoid';
-import { loadDb, tables } from './db';
+import { initDb, db } from './db';
 import { canTransition, isAgentOrAbove, isSupervisor, isOverdue, STATUS_LABELS, PRIORITY_LABELS } from './rules';
 import type { Ticket, TicketStatus, TicketPriority, TimelineEntry, UserRole } from './types';
 
-loadDb();
+initDb();
 
 const app = new Hono();
 app.use('*', cors({
@@ -34,19 +34,23 @@ function addTimeline(
   oldValue?: string,
   newValue?: string
 ) {
-  tables.timeline.insert({
-    id: nanoid(),
-    ticket_id: ticketId,
+  const stmt = db.prepare(`
+    INSERT INTO timeline (id, ticket_id, type, content, author_id, author_name, author_role, is_internal, old_value, new_value, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+  stmt.run(
+    nanoid(),
+    ticketId,
     type,
     content,
-    author_id: author.id,
-    author_name: author.name,
-    author_role: author.role,
-    is_internal: isInternal,
-    old_value: oldValue,
-    new_value: newValue,
-    created_at: new Date().toISOString(),
-  });
+    author.id,
+    author.name,
+    author.role,
+    isInternal ? 1 : 0,
+    oldValue || null,
+    newValue || null,
+    new Date().toISOString()
+  );
 }
 
 app.get('/api/health', (c) => c.json({ ok: true, time: new Date().toISOString() }));
@@ -54,10 +58,11 @@ app.get('/api/health', (c) => c.json({ ok: true, time: new Date().toISOString() 
 app.get('/api/users', (c) => {
   const auth = getAuthUser(c);
   if (!isAgentOrAbove(auth.role)) return c.json({ error: 'Forbidden' }, 403);
-  const users = tables.users.all()
-    .filter(u => u.role === 'agent' || u.role === 'supervisor')
-    .sort((a, b) => a.name.localeCompare(b.name))
-    .map(u => ({ id: u.id, name: u.name, role: u.role }));
+  const users = db.prepare(`
+    SELECT id, name, role FROM users 
+    WHERE role IN ('agent', 'supervisor') 
+    ORDER BY name
+  `).all();
   return c.json(users);
 });
 
@@ -73,36 +78,28 @@ app.post('/api/tickets', async (c) => {
   const now = new Date().toISOString();
   const priority: TicketPriority = 'medium';
 
-  tables.tickets.insert({
-    id,
-    query_code: queryCode,
-    title,
-    description,
-    contact_email,
-    status: 'new',
-    priority,
-    assigned_to: null,
-    assignee_name: null,
-    created_at: now,
-    updated_at: now,
-    resolved_at: null,
-    closed_at: null,
-    last_response_at: null,
-  });
+  const insertTicket = db.prepare(`
+    INSERT INTO tickets (
+      id, query_code, title, description, contact_email, status, priority,
+      assigned_to, assignee_name, created_at, updated_at, resolved_at, closed_at, last_response_at
+    ) VALUES (?, ?, ?, ?, ?, 'new', ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+  insertTicket.run(
+    id, queryCode, title, description, contact_email, priority,
+    null, null, now, now, null, null, null
+  );
 
   const guestAuth = { id: 'guest', name: '访客', role: 'guest' as UserRole };
   addTimeline(id, 'create', '工单已创建', guestAuth, false);
 
+  const insertAtt = db.prepare(`
+    INSERT INTO attachments (id, ticket_id, filename, size, mime_type, uploaded_at, uploaded_by)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+  `);
   for (const att of attachments) {
-    tables.attachments.insert({
-      id: nanoid(),
-      ticket_id: id,
-      filename: att.filename,
-      size: att.size || 0,
-      mime_type: att.mime_type || 'application/octet-stream',
-      uploaded_at: now,
-      uploaded_by: 'guest',
-    });
+    insertAtt.run(
+      nanoid(), id, att.filename, att.size || 0, att.mime_type || 'application/octet-stream', now, 'guest'
+    );
   }
 
   return c.json({ id, query_code: queryCode }, 201);
@@ -110,16 +107,20 @@ app.post('/api/tickets', async (c) => {
 
 app.get('/api/tickets/query/:code', (c) => {
   const code = c.req.param('code');
-  const ticket = tables.tickets.get({ query_code: code });
+  const ticket = db.prepare('SELECT * FROM tickets WHERE query_code = ?').get(code) as Ticket | undefined;
   if (!ticket) return c.json({ error: '无效的查询码' }, 404);
 
-  const timeline = tables.timeline.all({ ticket_id: ticket.id })
-    .filter(t => !t.is_internal)
-    .sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime());
+  const timeline = db.prepare(`
+    SELECT * FROM timeline 
+    WHERE ticket_id = ? AND is_internal = 0 
+    ORDER BY created_at ASC
+  `).all(ticket.id).map((row: any) => ({ ...row, is_internal: !!row.is_internal }));
 
-  const attachments = tables.attachments.all({ ticket_id: ticket.id }).map(a => ({
-    id: a.id, filename: a.filename, size: a.size, mime_type: a.mime_type, uploaded_at: a.uploaded_at,
-  }));
+  const attachments = db.prepare(`
+    SELECT id, filename, size, mime_type, uploaded_at 
+    FROM attachments 
+    WHERE ticket_id = ?
+  `).all(ticket.id);
 
   return c.json({ ticket, timeline, attachments });
 });
@@ -132,26 +133,25 @@ app.get('/api/tickets', (c) => {
   const assigned = c.req.query('assigned');
   const priority = c.req.query('priority');
 
-  let results = tables.tickets.all();
-  if (status) results = results.filter(t => t.status === status);
+  let sql = 'SELECT * FROM tickets WHERE 1=1';
+  const params: any[] = [];
+
+  if (status) { sql += ' AND status = ?'; params.push(status); }
   if (assigned && assigned !== 'all') {
     if (assigned === 'unassigned') {
-      results = results.filter(t => t.assigned_to === null);
+      sql += ' AND assigned_to IS NULL';
     } else {
-      results = results.filter(t => t.assigned_to === assigned);
+      sql += ' AND assigned_to = ?'; params.push(assigned);
     }
   }
-  if (priority) results = results.filter(t => t.priority === priority);
+  if (priority) { sql += ' AND priority = ?'; params.push(priority); }
 
-  const pOrder: Record<string, number> = { urgent: 1, high: 2, medium: 3, low: 4 };
-  results.sort((a, b) => {
-    const pa = pOrder[a.priority] ?? 5;
-    const pb = pOrder[b.priority] ?? 5;
-    if (pa !== pb) return pa - pb;
-    return new Date(b.created_at).getTime() - new Date(a.created_at).getTime();
-  });
+  sql += ` ORDER BY 
+    CASE priority WHEN 'urgent' THEN 1 WHEN 'high' THEN 2 WHEN 'medium' THEN 3 ELSE 4 END,
+    created_at DESC`;
 
-  return c.json(results.map(t => ({ ...t, is_overdue: isOverdue(t) })));
+  const tickets = db.prepare(sql).all(...params) as Ticket[];
+  return c.json(tickets.map(t => ({ ...t, is_overdue: isOverdue(t) })));
 });
 
 app.get('/api/tickets/:id', (c) => {
@@ -159,13 +159,14 @@ app.get('/api/tickets/:id', (c) => {
   if (!isAgentOrAbove(auth.role)) return c.json({ error: 'Forbidden' }, 403);
 
   const id = c.req.param('id');
-  const ticket = tables.tickets.get({ id });
+  const ticket = db.prepare('SELECT * FROM tickets WHERE id = ?').get(id) as Ticket | undefined;
   if (!ticket) return c.json({ error: '工单不存在' }, 404);
 
-  const timeline = tables.timeline.all({ ticket_id: id })
-    .sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime());
+  const timeline = db.prepare(`
+    SELECT * FROM timeline WHERE ticket_id = ? ORDER BY created_at ASC
+  `).all(id).map((row: any) => ({ ...row, is_internal: !!row.is_internal }));
 
-  const attachments = tables.attachments.all({ ticket_id: id });
+  const attachments = db.prepare('SELECT * FROM attachments WHERE ticket_id = ?').all(id);
 
   return c.json({ ticket: { ...ticket, is_overdue: isOverdue(ticket) }, timeline, attachments });
 });
@@ -177,15 +178,12 @@ app.patch('/api/tickets/:id/assign', async (c) => {
   const id = c.req.param('id');
   const { assigned_to, assignee_name } = await c.req.json();
 
-  const ticket = tables.tickets.get({ id });
+  const ticket = db.prepare('SELECT * FROM tickets WHERE id = ?').get(id) as Ticket | undefined;
   if (!ticket) return c.json({ error: '工单不存在' }, 404);
 
   const now = new Date().toISOString();
-  tables.tickets.update({ id }, {
-    assigned_to: assigned_to || null,
-    assignee_name: assignee_name || null,
-    updated_at: now,
-  });
+  db.prepare('UPDATE tickets SET assigned_to = ?, assignee_name = ?, updated_at = ? WHERE id = ?')
+    .run(assigned_to || null, assignee_name || null, now, id);
 
   addTimeline(
     id,
@@ -209,11 +207,12 @@ app.patch('/api/tickets/:id/priority', async (c) => {
   const valid = ['low', 'medium', 'high', 'urgent'];
   if (!valid.includes(priority)) return c.json({ error: '无效优先级' }, 400);
 
-  const ticket = tables.tickets.get({ id });
+  const ticket = db.prepare('SELECT * FROM tickets WHERE id = ?').get(id) as Ticket | undefined;
   if (!ticket) return c.json({ error: '工单不存在' }, 404);
 
   const now = new Date().toISOString();
-  tables.tickets.update({ id }, { priority: priority as TicketPriority, updated_at: now });
+  db.prepare('UPDATE tickets SET priority = ?, updated_at = ? WHERE id = ?')
+    .run(priority, now, id);
 
   addTimeline(
     id,
@@ -237,7 +236,7 @@ app.patch('/api/tickets/:id/status', async (c) => {
   const valid = ['new', 'in_progress', 'waiting_user', 'resolved', 'closed'];
   if (!valid.includes(status)) return c.json({ error: '无效状态' }, 400);
 
-  const ticket = tables.tickets.get({ id });
+  const ticket = db.prepare('SELECT * FROM tickets WHERE id = ?').get(id) as Ticket | undefined;
   if (!ticket) return c.json({ error: '工单不存在' }, 404);
 
   if (!canTransition(ticket.status as TicketStatus, status as TicketStatus)) {
@@ -247,10 +246,13 @@ app.patch('/api/tickets/:id/status', async (c) => {
   }
 
   const now = new Date().toISOString();
-  const patch: Partial<Ticket> = { status: status as TicketStatus, updated_at: now };
-  if (status === 'resolved') patch.resolved_at = now;
-  if (status === 'closed') patch.closed_at = now;
-  tables.tickets.update({ id }, patch);
+  let updateSql = 'UPDATE tickets SET status = ?, updated_at = ?';
+  const updates: any[] = [status, now];
+  if (status === 'resolved') { updateSql += ', resolved_at = ?'; updates.push(now); }
+  if (status === 'closed') { updateSql += ', closed_at = ?'; updates.push(now); }
+  updateSql += ' WHERE id = ?';
+  updates.push(id);
+  db.prepare(updateSql).run(...updates);
 
   addTimeline(
     id,
@@ -273,11 +275,12 @@ app.post('/api/tickets/:id/notes', async (c) => {
   const { content, is_internal = true } = await c.req.json();
   if (!content) return c.json({ error: '内容不能为空' }, 400);
 
-  const ticket = tables.tickets.get({ id });
+  const ticket = db.prepare('SELECT * FROM tickets WHERE id = ?').get(id);
   if (!ticket) return c.json({ error: '工单不存在' }, 404);
 
   const now = new Date().toISOString();
-  tables.tickets.update({ id }, { last_response_at: now, updated_at: now });
+  db.prepare('UPDATE tickets SET last_response_at = ?, updated_at = ? WHERE id = ?')
+    .run(now, now, id);
 
   addTimeline(id, is_internal ? 'note' : 'reply', content, auth, is_internal);
 
@@ -289,25 +292,23 @@ app.post('/api/tickets/:code/reply', async (c) => {
   const { content, attachments = [] } = await c.req.json();
   if (!content) return c.json({ error: '内容不能为空' }, 400);
 
-  const ticket = tables.tickets.get({ query_code: code });
+  const ticket = db.prepare('SELECT * FROM tickets WHERE query_code = ?').get(code) as Ticket | undefined;
   if (!ticket) return c.json({ error: '无效的查询码' }, 404);
 
   const now = new Date().toISOString();
-  tables.tickets.update({ id: ticket.id }, { updated_at: now });
+  db.prepare('UPDATE tickets SET updated_at = ? WHERE id = ?').run(now, ticket.id);
 
   const guestAuth = { id: 'guest-' + ticket.id.slice(0, 6), name: '访客', role: 'guest' as UserRole };
   addTimeline(ticket.id, 'reply', content, guestAuth, false);
 
+  const insertAtt = db.prepare(`
+    INSERT INTO attachments (id, ticket_id, filename, size, mime_type, uploaded_at, uploaded_by)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+  `);
   for (const att of attachments) {
-    tables.attachments.insert({
-      id: nanoid(),
-      ticket_id: ticket.id,
-      filename: att.filename,
-      size: att.size || 0,
-      mime_type: att.mime_type || 'application/octet-stream',
-      uploaded_at: now,
-      uploaded_by: 'guest',
-    });
+    insertAtt.run(
+      nanoid(), ticket.id, att.filename, att.size || 0, att.mime_type || 'application/octet-stream', now, 'guest'
+    );
   }
 
   return c.json({ ok: true });
@@ -318,21 +319,26 @@ app.get('/api/stats/overview', (c) => {
   if (!isSupervisor(auth.role)) return c.json({ error: 'Forbidden' }, 403);
 
   const byStatus: Record<string, number> = {};
-  const allTickets = tables.tickets.all();
-  allTickets.forEach(t => { byStatus[t.status] = (byStatus[t.status] || 0) + 1; });
+  const statusRows = db.prepare('SELECT status, COUNT(*) as c FROM tickets GROUP BY status').all() as { status: string; c: number }[];
+  statusRows.forEach(r => { byStatus[r.status] = r.c; });
 
+  const allTickets = db.prepare('SELECT * FROM tickets').all() as Ticket[];
   const overdue = allTickets.filter(t => isOverdue(t)).length;
 
-  const byEmail: Record<string, number> = {};
-  allTickets.forEach(t => { byEmail[t.contact_email] = (byEmail[t.contact_email] || 0) + 1; });
-  const dupEmails = Object.entries(byEmail).filter(([_, c]) => c > 1);
-  const duplicateCount = dupEmails.reduce((sum, [_, c]) => sum + (c - 1), 0);
+  const dupRows = db.prepare(`
+    SELECT contact_email, COUNT(*) as c 
+    FROM tickets 
+    GROUP BY contact_email 
+    HAVING c > 1
+    ORDER BY c DESC
+  `).all() as { contact_email: string; c: number }[];
+  const duplicateCount = dupRows.reduce((sum, r) => sum + (r.c - 1), 0);
 
   return c.json({
     total: allTickets.length,
     by_status: byStatus,
     overdue,
-    duplicate_emails: dupEmails.length,
+    duplicate_emails: dupRows.length,
     duplicate_tickets: duplicateCount,
   });
 });
@@ -344,32 +350,30 @@ app.get('/api/stats/by-agent', (c) => {
   const priority = c.req.query('priority') || 'all';
   const agentFilter = c.req.query('agent') || 'all';
 
-  let assignedTickets = tables.tickets.all().filter(t => t.assigned_to !== null);
-  if (priority !== 'all') assignedTickets = assignedTickets.filter(t => t.priority === priority);
-  if (agentFilter !== 'all') assignedTickets = assignedTickets.filter(t => t.assigned_to === agentFilter);
+  let where = 'WHERE assigned_to IS NOT NULL';
+  const params: any[] = [];
+  if (priority !== 'all') { where += ' AND priority = ?'; params.push(priority); }
+  if (agentFilter !== 'all') { where += ' AND assigned_to = ?'; params.push(agentFilter); }
 
-  const byAgent: Record<string, any> = {};
-  assignedTickets.forEach(t => {
-    const key = t.assigned_to!;
-    if (!byAgent[key]) {
-      byAgent[key] = {
-        agent_id: key,
-        agent_name: t.assignee_name,
-        total: 0,
-        cnt_new: 0, cnt_in_progress: 0, cnt_waiting: 0, cnt_resolved: 0, cnt_closed: 0,
-      };
-    }
-    byAgent[key].total++;
-    (byAgent[key] as any)['cnt_' + (t.status === 'waiting_user' ? 'waiting' : t.status)]++;
-  });
+  const rows = db.prepare(`
+    SELECT 
+      assigned_to as agent_id,
+      assignee_name as agent_name,
+      COUNT(*) as total,
+      SUM(CASE WHEN status = 'new' THEN 1 ELSE 0 END) as cnt_new,
+      SUM(CASE WHEN status = 'in_progress' THEN 1 ELSE 0 END) as cnt_in_progress,
+      SUM(CASE WHEN status = 'waiting_user' THEN 1 ELSE 0 END) as cnt_waiting,
+      SUM(CASE WHEN status = 'resolved' THEN 1 ELSE 0 END) as cnt_resolved,
+      SUM(CASE WHEN status = 'closed' THEN 1 ELSE 0 END) as cnt_closed
+    FROM tickets
+    ${where}
+    GROUP BY assigned_to, assignee_name
+    ORDER BY total DESC
+  `).all(...params);
 
-  const agents = Object.values(byAgent).sort((a, b) => b.total - a.total);
-  const allAgents = tables.users.all()
-    .filter(u => u.role === 'agent')
-    .sort((a, b) => a.name.localeCompare(b.name))
-    .map(u => ({ id: u.id, name: u.name }));
+  const allAgents = db.prepare("SELECT id, name FROM users WHERE role = 'agent' ORDER BY name").all();
 
-  return c.json({ agents, all_agents: allAgents });
+  return c.json({ agents: rows, all_agents: allAgents });
 });
 
 app.get('/api/stats/overdue', (c) => {
@@ -377,8 +381,11 @@ app.get('/api/stats/overdue', (c) => {
   if (!isSupervisor(auth.role)) return c.json({ error: 'Forbidden' }, 403);
 
   const nowTs = Date.now();
-  const tickets = tables.tickets.all()
-    .filter(t => t.status !== 'resolved' && t.status !== 'closed')
+  const tickets = db.prepare(`
+    SELECT * FROM tickets WHERE status NOT IN ('resolved', 'closed')
+  `).all() as Ticket[];
+
+  const result = tickets
     .map(t => {
       const ref = t.last_response_at || t.created_at;
       const hoursSince = (nowTs - new Date(ref).getTime()) / (1000 * 60 * 60);
@@ -388,7 +395,7 @@ app.get('/api/stats/overdue', (c) => {
     .map(t => ({ ...t, overdue_hours: Math.round(t.hours_since - 24) }))
     .sort((a, b) => b.hours_since - a.hours_since);
 
-  return c.json(tickets);
+  return c.json(result);
 });
 
 app.get('/api/stats/duplicates', (c) => {
@@ -396,10 +403,11 @@ app.get('/api/stats/duplicates', (c) => {
   if (!isSupervisor(auth.role)) return c.json({ error: 'Forbidden' }, 403);
 
   const byEmail: Record<string, number> = {};
-  tables.tickets.all().forEach(t => { byEmail[t.contact_email] = (byEmail[t.contact_email] || 0) + 1; });
-  const dupEmails = new Set(Object.keys(byEmail).filter(e => byEmail[e] > 1));
+  const allTickets = db.prepare('SELECT * FROM tickets').all() as Ticket[];
+  allTickets.forEach(t => { byEmail[t.contact_email] = (byEmail[t.contact_email] || 0) + 1; });
 
-  const rows = tables.tickets.all()
+  const dupEmails = new Set(Object.keys(byEmail).filter(e => byEmail[e] > 1));
+  const rows = allTickets
     .filter(t => dupEmails.has(t.contact_email))
     .map(t => ({
       contact_email: t.contact_email,
@@ -446,5 +454,5 @@ server.on('request', async (req, res) => {
   }
 });
 server.listen(PORT, () => {
-  console.log(`✅ Server running at http://localhost:${PORT}`);
+  console.log(`✅ SQLite backend running at http://localhost:${PORT}`);
 });

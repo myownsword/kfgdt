@@ -1,280 +1,140 @@
 import fs from 'fs';
 import path from 'path';
+const { DatabaseSync } = require('node:sqlite');
 import type { Ticket, TimelineEntry, AttachmentMeta, User } from './types';
 import type { TicketStatus, TicketPriority, UserRole } from './types';
 
-const DATA_PATH = path.join(__dirname, '..', 'data.json');
+const DB_PATH = path.join(__dirname, '..', 'tickets.db');
+const LEGACY_DATA_PATH = path.join(__dirname, '..', 'data.json');
 
-interface DataStore {
-  users: User[];
-  tickets: Ticket[];
-  timeline: TimelineEntry[];
-  attachments: AttachmentMeta[];
-}
-
-let store: DataStore = {
-  users: [],
-  tickets: [],
-  timeline: [],
-  attachments: [],
-};
-
-let saveTimer: NodeJS.Timeout | null = null;
-
-function scheduleSave() {
-  if (saveTimer) clearTimeout(saveTimer);
-  saveTimer = setTimeout(() => {
-    try {
-      fs.writeFileSync(DATA_PATH, JSON.stringify(store, null, 2), 'utf-8');
-    } catch (e) {
-      console.error('Save failed:', e);
-    }
-  }, 100);
-}
-
-export function loadDb() {
-  try {
-    if (fs.existsSync(DATA_PATH)) {
-      const raw = fs.readFileSync(DATA_PATH, 'utf-8');
-      store = JSON.parse(raw);
-      console.log('Loaded data from', DATA_PATH, '- tickets:', store.tickets.length);
-      return;
-    }
-  } catch (e) {
-    console.warn('Failed to load data, starting fresh:', e);
-  }
-  initDb();
-}
+export type DatabaseSyncType = any;
+export let db: DatabaseSyncType;
 
 export function initDb() {
-  if (store.users.length === 0) {
+  console.log(`Using SQLite database at: ${DB_PATH}`);
+  db = new DatabaseSync(DB_PATH);
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS users (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      role TEXT NOT NULL CHECK (role IN ('guest', 'agent', 'supervisor')),
+      created_at TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS tickets (
+      id TEXT PRIMARY KEY,
+      query_code TEXT UNIQUE NOT NULL,
+      title TEXT NOT NULL,
+      description TEXT NOT NULL,
+      contact_email TEXT NOT NULL,
+      status TEXT NOT NULL CHECK (status IN ('new', 'in_progress', 'waiting_user', 'resolved', 'closed')),
+      priority TEXT NOT NULL CHECK (priority IN ('low', 'medium', 'high', 'urgent')),
+      assigned_to TEXT REFERENCES users(id),
+      assignee_name TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      resolved_at TEXT,
+      closed_at TEXT,
+      last_response_at TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS timeline (
+      id TEXT PRIMARY KEY,
+      ticket_id TEXT NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
+      type TEXT NOT NULL,
+      content TEXT NOT NULL,
+      author_id TEXT NOT NULL,
+      author_name TEXT NOT NULL,
+      author_role TEXT NOT NULL,
+      is_internal INTEGER NOT NULL DEFAULT 0,
+      old_value TEXT,
+      new_value TEXT,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS attachments (
+      id TEXT PRIMARY KEY,
+      ticket_id TEXT NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
+      filename TEXT NOT NULL,
+      size INTEGER NOT NULL,
+      mime_type TEXT NOT NULL,
+      uploaded_at TEXT NOT NULL,
+      uploaded_by TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_tickets_status ON tickets(status);
+    CREATE INDEX IF NOT EXISTS idx_tickets_assigned ON tickets(assigned_to);
+    CREATE INDEX IF NOT EXISTS idx_tickets_priority ON tickets(priority);
+    CREATE INDEX IF NOT EXISTS idx_timeline_ticket ON timeline(ticket_id);
+    CREATE INDEX IF NOT EXISTS idx_attachments_ticket ON attachments(ticket_id);
+  `);
+
+  const userCount = (db.prepare('SELECT COUNT(*) as c FROM users').get() as { c: number }).c;
+  if (userCount === 0) {
+    console.log('Initializing default users...');
     const now = new Date().toISOString();
-    store.users = [
-      { id: 'agent-1', name: '张三', role: 'agent' as UserRole, created_at: now },
-      { id: 'agent-2', name: '李四', role: 'agent' as UserRole, created_at: now },
-      { id: 'agent-3', name: '王五', role: 'agent' as UserRole, created_at: now },
-      { id: 'super-1', name: '赵主管', role: 'supervisor' as UserRole, created_at: now },
-    ];
-    scheduleSave();
-    console.log('Initialized fresh database');
+    const insertUser = db.prepare('INSERT INTO users (id, name, role, created_at) VALUES (?, ?, ?, ?)');
+    insertUser.run('agent-1', '张三', 'agent', now);
+    insertUser.run('agent-2', '李四', 'agent', now);
+    insertUser.run('agent-3', '王五', 'agent', now);
+    insertUser.run('super-1', '赵主管', 'supervisor', now);
   }
+
+  migrateLegacyData();
+
+  const ticketCount = (db.prepare('SELECT COUNT(*) as c FROM tickets').get() as { c: number }).c;
+  console.log(`SQLite initialized: ${ticketCount} tickets in database`);
 }
 
-type WhereCondition = Record<string, any>;
+function migrateLegacyData() {
+  if (!fs.existsSync(LEGACY_DATA_PATH)) return;
 
-function matchRow(row: any, where: WhereCondition): boolean {
-  for (const key in where) {
-    if (where[key] === undefined || where[key] === null) {
-      if (row[key] !== null && row[key] !== undefined) return false;
-    } else if (row[key] !== where[key]) {
-      return false;
+  try {
+    console.log('Found legacy data.json, migrating to SQLite...');
+    const raw = fs.readFileSync(LEGACY_DATA_PATH, 'utf-8');
+    const legacy = JSON.parse(raw);
+
+    const insertUser = db.prepare('INSERT OR IGNORE INTO users (id, name, role, created_at) VALUES (?, ?, ?, ?)');
+    const insertTicket = db.prepare(`INSERT OR IGNORE INTO tickets (
+      id, query_code, title, description, contact_email, status, priority,
+      assigned_to, assignee_name, created_at, updated_at, resolved_at, closed_at, last_response_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+    const insertTimeline = db.prepare(`INSERT OR IGNORE INTO timeline (
+      id, ticket_id, type, content, author_id, author_name, author_role,
+      is_internal, old_value, new_value, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+    const insertAttachment = db.prepare(`INSERT OR IGNORE INTO attachments (
+      id, ticket_id, filename, size, mime_type, uploaded_at, uploaded_by
+    ) VALUES (?, ?, ?, ?, ?, ?, ?)`);
+
+    let migrated = 0;
+    for (const u of legacy.users || []) {
+      insertUser.run(u.id, u.name, u.role, u.created_at || new Date().toISOString());
     }
-  }
-  return true;
-}
-
-class Table<T extends { id: string }> {
-  constructor(private list: () => T[]) {}
-
-  all(where?: WhereCondition, orderBy?: { key: string; dir?: 'asc' | 'desc' }[]): T[] {
-    let result = where ? this.list().filter(r => matchRow(r, where)) : [...this.list()];
-    if (orderBy) {
-      result.sort((a, b) => {
-        for (const o of orderBy) {
-          const va = (a as any)[o.key];
-          const vb = (b as any)[o.key];
-          if (va < vb) return o.dir === 'desc' ? 1 : -1;
-          if (va > vb) return o.dir === 'desc' ? -1 : 1;
-        }
-        return 0;
-      });
+    for (const t of legacy.tickets || []) {
+      insertTicket.run(
+        t.id, t.query_code, t.title, t.description, t.contact_email, t.status, t.priority,
+        t.assigned_to, t.assignee_name, t.created_at, t.updated_at, t.resolved_at, t.closed_at, t.last_response_at
+      );
+      migrated++;
     }
-    return result;
-  }
-
-  get(where: WhereCondition): T | undefined {
-    return this.list().find(r => matchRow(r, where));
-  }
-
-  insert(row: T) {
-    this.list().push(row);
-    scheduleSave();
-  }
-
-  update(where: WhereCondition, patch: Partial<T>) {
-    const rows = this.list();
-    let count = 0;
-    for (let i = 0; i < rows.length; i++) {
-      if (matchRow(rows[i], where)) {
-        rows[i] = { ...rows[i], ...patch } as T;
-        count++;
-      }
+    for (const tl of legacy.timeline || []) {
+      insertTimeline.run(
+        tl.id, tl.ticket_id, tl.type, tl.content, tl.author_id, tl.author_name, tl.author_role,
+        tl.is_internal ? 1 : 0, tl.old_value || null, tl.new_value || null, tl.created_at
+      );
     }
-    if (count > 0) scheduleSave();
-    return count;
-  }
+    for (const a of legacy.attachments || []) {
+      insertAttachment.run(a.id, a.ticket_id, a.filename, a.size, a.mime_type, a.uploaded_at, a.uploaded_by);
+    }
 
-  delete(where: WhereCondition) {
-    const before = this.list().length;
-    store.tickets = store.tickets.filter(r => !matchRow(r, where)) as any;
-    store.timeline = store.timeline.filter(r => !matchRow(r, where)) as any;
-    store.attachments = store.attachments.filter(r => !matchRow(r, where)) as any;
-    const after = this.list().length;
-    if (before !== after) scheduleSave();
-    return before - after;
-  }
+    console.log(`Migration complete: ${migrated} tickets imported from JSON`);
 
-  custom<R>(fn: (rows: T[]) => R): R {
-    return fn(this.list());
+    const backupPath = LEGACY_DATA_PATH + '.bak';
+    fs.renameSync(LEGACY_DATA_PATH, backupPath);
+    console.log(`Legacy data backed up to: ${backupPath}`);
+  } catch (e) {
+    console.error('Migration failed:', e);
   }
 }
-
-export const tables = {
-  users: new Table<User>(() => store.users),
-  tickets: new Table<Ticket>(() => store.tickets),
-  timeline: new Table<TimelineEntry>(() => store.timeline),
-  attachments: new Table<AttachmentMeta>(() => store.attachments),
-};
-
-class StatementSim {
-  constructor(private sql: string) {}
-  run(...params: any[]) {
-    const sql = this.sql.trim().toUpperCase();
-    if (sql.startsWith('INSERT INTO USERS')) {
-      tables.users.insert({
-        id: params[0], name: params[1], role: params[2], created_at: params[3],
-      } as User);
-      return { changes: 1 };
-    }
-    if (sql.startsWith('INSERT INTO TICKETS')) {
-      const keys = ['id','query_code','title','description','contact_email','status','priority','assigned_to','assignee_name','created_at','updated_at','resolved_at','closed_at','last_response_at'];
-      const obj: any = {};
-      keys.forEach((k, i) => { obj[k] = params[i] ?? null; });
-      tables.tickets.insert(obj as Ticket);
-      return { changes: 1 };
-    }
-    if (sql.startsWith('INSERT INTO TIMELINE')) {
-      const keys = ['id','ticket_id','type','content','author_id','author_name','author_role','is_internal','old_value','new_value','created_at'];
-      const obj: any = {};
-      keys.forEach((k, i) => { obj[k] = params[i] ?? null; });
-      obj.is_internal = obj.is_internal === 1 ? true : obj.is_internal === 0 ? false : obj.is_internal;
-      tables.timeline.insert(obj as TimelineEntry);
-      return { changes: 1 };
-    }
-    if (sql.startsWith('INSERT INTO ATTACHMENTS')) {
-      const keys = ['id','ticket_id','filename','size','mime_type','uploaded_at','uploaded_by'];
-      const obj: any = {};
-      keys.forEach((k, i) => { obj[k] = params[i] ?? null; });
-      tables.attachments.insert(obj as AttachmentMeta);
-      return { changes: 1 };
-    }
-    if (sql.startsWith('UPDATE TICKETS')) {
-      const setClauses = this.sql.match(/SET (.+?) WHERE/i)?.[1] || '';
-      const setKeys = setClauses.split(',').map(s => s.trim().split('=')[0].trim());
-      const whereKey = this.sql.match(/WHERE (.+)$/i)?.[1].trim().split('=')[0].trim() || 'id';
-      const whereValue = params[params.length - 1];
-      const patch: any = {};
-      setKeys.forEach((k, i) => { patch[k] = params[i] ?? null; });
-      return tables.tickets.update({ [whereKey]: whereValue }, patch);
-    }
-    return { changes: 0 };
-  }
-
-  all(...params: any[]): any[] {
-    const sql = this.sql.toUpperCase();
-    if (sql.includes('FROM USERS')) {
-      if (sql.includes('ROLE IN')) {
-        return tables.users.all().filter(u => u.role === 'agent' || u.role === 'supervisor')
-          .sort((a, b) => a.name.localeCompare(b.name));
-      }
-      if (sql.includes("ROLE = 'AGENT'")) {
-        return tables.users.all().filter(u => u.role === 'agent').sort((a, b) => a.name.localeCompare(b.name));
-      }
-      return tables.users.all();
-    }
-    if (sql.includes('FROM TICKETS')) {
-      if (sql.includes('GROUP BY')) return [];
-      let results = tables.tickets.all();
-      if (sql.includes('STATUS = ?')) {
-        const statusIdx = sql.indexOf('STATUS = ?');
-        const assignedIdx = sql.indexOf('ASSIGNED_TO');
-        let si = 0, ai = -1;
-        if (statusIdx >= 0) {
-          if (assignedIdx > statusIdx) { ai = 1; si = 0; }
-        }
-        results = results.filter(t => t.status === params[si]);
-        if (ai >= 0) {
-          if (params[ai] === null || params[ai] === undefined) {
-            results = results.filter(t => t.assigned_to === null);
-          } else {
-            results = results.filter(t => t.assigned_to === params[ai]);
-          }
-        }
-      }
-      if (sql.includes('ASSIGNED_TO IS NOT NULL')) {
-        results = results.filter(t => t.assigned_to !== null);
-        const wherePriority = sql.includes('PRIORITY = ?');
-        const whereAssigned = sql.includes('AND ASSIGNED_TO = ?');
-        if (wherePriority && !whereAssigned) {
-          results = results.filter(t => t.priority === params[0]);
-        } else if (whereAssigned) {
-          let pi = 0, ai = 1;
-          if (!wherePriority) { pi = -1; ai = 0; }
-          if (pi >= 0) results = results.filter(t => t.priority === params[pi]);
-          results = results.filter(t => t.assigned_to === params[ai]);
-        }
-      }
-      const pOrder = { urgent: 1, high: 2, medium: 3, low: 4 } as Record<string, number>;
-      results.sort((a, b) => {
-        const pa = pOrder[a.priority] ?? 5;
-        const pb = pOrder[b.priority] ?? 5;
-        if (pa !== pb) return pa - pb;
-        return new Date(b.created_at).getTime() - new Date(a.created_at).getTime();
-      });
-      return results;
-    }
-    if (sql.includes('FROM TIMELINE')) {
-      const ticketId = this.sql.includes('?') ? params[0] : null;
-      let list = tables.timeline.all();
-      if (ticketId) list = list.filter(t => t.ticket_id === ticketId);
-      if (sql.includes('IS_INTERNAL = 0')) list = list.filter(t => !t.is_internal);
-      list.sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime());
-      return list;
-    }
-    if (sql.includes('FROM ATTACHMENTS')) {
-      const ticketId = this.sql.includes('?') ? params[0] : null;
-      let list = tables.attachments.all();
-      if (ticketId) list = list.filter(a => a.ticket_id === ticketId);
-      return list;
-    }
-    if (sql.includes('COUNT(*)') && sql.includes('FROM USERS')) {
-      return [{ c: tables.users.all().length }];
-    }
-    if (sql.includes('GROUP BY STATUS') && sql.includes('COUNT(*)')) {
-      const byStatus: Record<string, number> = {};
-      for (const t of tables.tickets.all()) byStatus[t.status] = (byStatus[t.status] || 0) + 1;
-      return Object.entries(byStatus).map(([status, c]) => ({ status, c }));
-    }
-    if (sql.includes('GROUP BY CONTACT_EMAIL')) {
-      const byEmail: Record<string, number> = {};
-      for (const t of tables.tickets.all()) byEmail[t.contact_email] = (byEmail[t.contact_email] || 0) + 1;
-      return Object.entries(byEmail)
-        .filter(([_, c]) => c > 1)
-        .map(([contact_email, c]) => ({ contact_email, c }))
-        .sort((a, b) => b.c - a.c);
-    }
-    return [];
-  }
-
-  get(...params: any[]): any | undefined {
-    const results = this.all(...params);
-    return results[0];
-  }
-}
-
-export const db = {
-  pragma: () => {},
-  exec: () => {},
-  prepare: (sql: string) => new StatementSim(sql),
-  tables,
-};
